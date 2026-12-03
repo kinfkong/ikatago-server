@@ -1,45 +1,42 @@
 server:
   listen: 0.0.0.0:2223
-  
+useGPUs: 0
 katago:
   bins:
-    - name: mock-katago # name it any name
-      path: ./data/bins/run-mock-katago.sh # the katago bin file location
-      description: The mock katago
-    - name: test # name it any name
-      path: ./data/bins/test.sh
-      description: for any command test
+    - name: katago-OPENCL
+      path: ./data/bins/run-mock-katago.sh
+      description: opencl katago
+      backend: opencl
+      overrideConfig: numSearchThreads=21,@computed_nnMaxBatchSize=nextPowerOfTwo(toFloat(numSearchThreads)/3)
+   
   weights:
     - name: 20b
-      path: ./data/weights/model.bin.gz
+      path: ./data/weights/20b.bin.gz
+      description: 20b,让子棋常用权重
+      optional: true
+   
   configs:
-    - name: default
+    - name: default_gtp
       path: ./data/configs/default_gtp.cfg
-  defaultBinName: mock-katago
+      description: 默认配置
+   
+  runEnvs:
+    - CUDA_DEVICE_ORDER=PCI_BUS_ID
+  defaultBinName: katago-OPENCL
   defaultWeightName: 20b
-  defaultConfigName: default
-  customConfigDir: ./data
+  defaultConfigName: default_gtp 
+  customConfigDir: ./user-data
   enableWeightsDetectionInDir: ./data/weights
-
-gomoku:
-  bins:
-    - name: mock-gomoku-katago # name it any name
-      path: ./gomoku-data/bins/run-mock-katago.sh # the katago bin file location
-      description: The mock katago
-    - name: test # name it any name
-      path: ./gomoku-data/bins/test.sh
-      description: for any command test
-  weights:
-    - name: 20b
-      path: ./gomoku-data/weights/model.bin.gz
-  configs:
-    - name: default
-      path: ./gomoku-data/configs/default_gtp.cfg
-  defaultBinName: mock-gomoku-katago
-  defaultWeightName: 20b
-  defaultConfigName: default
-  customConfigDir: ./gomoku-data
-  enableWeightsDetectionInDir: ./gomoku-data/weights
+  readyChecks:
+      - subCommandType: gtp
+        characteristics: "GTP ready, beginning main protocol loop"
+        where: "stderr"
+      - subCommandType: contribute
+        characteristics: "Starting game"
+        where: "stdout"
+      - subCommandType: benchmark
+        characteristics: "Your GTP config is currently set"
+        where: "stdout"
 
 use_nat: frp
 
@@ -51,3 +48,16 @@ nats: # only the name configured in "user_nat" will be used
 users:
   file: ./data/userlist.txt
 
+systemManager:
+  enable: false
+  api: http://127.0.0.1:8304
+  powerLimit: 500
+
+precache:
+  enable: true
+  cmds:
+    - cmd: --engine-type go --weight 20b --name katago-TENSORRT
+      gtpCmds:
+        - boardsize 19
+        - boardsize 13
+        - boardsize 9

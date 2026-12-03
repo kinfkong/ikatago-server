@@ -13,7 +13,7 @@ type Runner struct {
 
 func (runner *Runner) ShowInfo() {
 	os.Stderr.WriteString("This is mock katago.\n")
-	os.Stderr.WriteString("Ready to accept gpt commands\n")
+	os.Stderr.WriteString("GTP ready, beginning main protocol loop\n")
 }
 
 func (runner *Runner) runGetRules() {

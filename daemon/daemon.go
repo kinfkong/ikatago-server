@@ -12,11 +12,14 @@ type WorkerData struct {
 	ID string `json:"id"`
 	// WorkerType the type of the worker: ikatago-server, daemon
 	WorkerType string `json:"workerType"`
+	Important  bool   `json:"important"`
 	// RunningCommands the commands that created by the worker and running
 	RunningCommands []utils.CommandInfo `json:"runningCommands"`
 	GPUs            []string            `json:"gpus"`
 	// ExtraInfo the extraInfo
 	ExtraInfo map[string]interface{} `json:"extraInfo"`
+	// FailedCommands the failed commands
+	FailedCommands []string `json:"failedCommands"`
 	// Timestamp the time stamp of the data
 	Timestamp time.Time `json:"timestamp"`
 }

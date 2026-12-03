@@ -24,22 +24,34 @@ then
 else
     CUDA_VERSION=$(nvidia-smi -q | grep "CUDA Version" | sed "s/^CUDA Version.*:[^0-9]*\(.*\)\.\(.*\)\.*$/\1.\2/g")
 fi
-ENV_NAME=$OS_NAME-cuda-$CUDA_VERSION
-KATAGO_VERSIONS="1.7.0"
+
 GPU_NUM=$(($(nvidia-smi -q | grep "Attached GPUs" | cut -d':' -f2)))
 echo "System Env: " $ENV_NAME
 echo "GPU Info: " $GPU_NAME x $GPU_NUM
-PACKAGE=ubuntu-cuda-$CUDA_VERSION
-#if [ "$1" != "" ]
-#then
-#    PACKAGE=$1
-#fi
-if [[ "$PACKAGE" == "ubuntu-cuda-11"* ]]
+BACKEND=$1
+if [ "$BACKEND" == "AUTO" ]
 then
-    # use cuda 11.1 instead
-    PACKAGE=ubuntu-cuda-11.1
+    BACKEND="CUDA"
 fi
-echo "USING PACKAGE: $PACKAGE"
+if [ "$BACKEND" == "" ]
+then
+    BACKEND="CUDA"
+fi
+BACKEND=$1
+if [ "$BACKEND" == "AUTO" ]
+then
+    BACKEND="CUDA"
+fi
+if [ "$BACKEND" == "" ]
+then
+    BACKEND="CUDA"
+fi
+SEARCH_THREAD_NUM=$2
+if [ "$SEARCH_THREAD_NUM" == "AUTO" ]
+then
+    SEARCH_THREAD_NUM=""
+fi
+echo "USING BACKEND: $BACKEND"
 update_file() {
     FILE_PATH=$1
     FILE_URL=$2
@@ -72,15 +84,12 @@ update_file() {
 }
 mkdir -p ./resources
 echo "Downloading engines..."
-for KATAGO_VERSION in $KATAGO_VERSIONS
-do
-    update_file ./resources/gomoku-$KATAGO_VERSION-$PACKAGE.zip $DATA_DOWNLOAD_URL/gomoku-$KATAGO_VERSION-$PACKAGE.zip
-    if [ $? -ne 0 ]
-    then
-        echo "Failed to download the engines."
-        exit -1
-    fi
-done
+update_file ./resources/gomoku-$BACKEND.zip $DATA_DOWNLOAD_URL/gomoku-$BACKEND.zip
+if [ $? -ne 0 ]
+then
+    echo "Failed to download the engines."
+    exit -1
+fi
 
 echo "Downloading weights..."
 update_file ./resources/gomoku-weights.zip $DATA_DOWNLOAD_URL/gomoku-weights.zip
@@ -91,7 +100,7 @@ then
 fi
 
 echo "Downloading work..."
-update_file ./resources/gomoku-work.zip $DATA_DOWNLOAD_URL/gomoku-work.zip 7306ece9dea85e619ec3c3484796af7c
+update_file ./resources/gomoku-work.zip $DATA_DOWNLOAD_URL/gomoku-work.zip
 if [ $? -ne 0 ]
 then
     echo "Failed to download the work."
@@ -104,13 +113,9 @@ cd ./resources
 echo "Installing weights..."
 rm -rf gomoku-weights && unzip gomoku-weights.zip >/dev/null 2>&1
 echo "Installing engines..."
-for KATAGO_VERSION in $KATAGO_VERSIONS
-do
-    rm -rf gomoku-$KATAGO_VERSION-$PACKAGE && unzip gomoku-$KATAGO_VERSION-$PACKAGE.zip  >/dev/null 2>&1
-done
+rm -rf gomoku-$BACKEND && unzip gomoku-$BACKEND.zip  >/dev/null 2>&1
 echo "Installing others..."
 rm -rf gomoku-work && unzip gomoku-work.zip >/dev/null 2>&1
-rm -rf configs && unzip configs.zip >/dev/null 2>&1
 cd -
 rm -rf work
 mv ./resources/gomoku-work ./work
@@ -119,31 +124,44 @@ mv ./resources/gomoku-weights ./work/data/weights
 
 mkdir -p ./work/data/configs
 rm -rf ./work/data/configs/default_gtp.cfg
-mv ./work/default.cfg ./work/data/configs/default_gtp.cfg
-SEARCH_THREAD_NUM=$(($GPU_NUM * 48))
+mv ./work/default_gtp.cfg ./work/data/configs/default_gtp.cfg
+if [ "$SEARCH_THREAD_NUM" == "" ]
+then
+    SEARCH_THREAD_NUM=$(($GPU_NUM * 48))
+fi
 echo "Using Thread Num: $SEARCH_THREAD_NUM"
-
-CMD="s/numSearchThreads = .*/numSearchThreads = $SEARCH_THREAD_NUM/g"
-sed -i "$CMD" ./work/data/configs/default_gtp.cfg
-CMD="s/^.*numNNServerThreadsPerModel.*$//g"
-sed -i "$CMD" ./work/data/configs/default_gtp.cfg
-CMD="s/^.*gpuToUseThread.*$//g"
-sed -i "$CMD" ./work/data/configs/default_gtp.cfg
-
-echo "numNNServerThreadsPerModel = $GPU_NUM" >> ./work/data/configs/default_gtp.cfg
-i=0
-while [ $i -lt $GPU_NUM ]
-do
-    echo "gpuToUseThread$i = $i" >> ./work/data/configs/default_gtp.cfg
-    i=$(($i + 1))
-done
-
+USE_GPUS=$(seq 0 $((GPU_NUM-1)) | tr '\n' ',' | sed 's/,$//g')
+echo "Using GPUS: $USE_GPUS"
+if [ "$BACKEND" == "OPENCL" ]
+then
+    BACKEND_LOWERCASE="opencl"
+fi
+if [ "$BACKEND" == "CUDA" ]
+then
+    BACKEND_LOWERCASE="cuda"
+fi
+if [ "$BACKEND" == "TENSORRT" ]
+then
+    BACKEND_LOWERCASE="trt"
+fi
+target_file=./work/config/conf.yaml
+sed -i 's/\$\$USE_GPUS\$\$/'$USE_GPUS'/' $target_file
+sed -i 's/\$\$SEARCH_THREAD_NUM\$\$/'$SEARCH_THREAD_NUM'/' $target_file
+sed -i 's/\$\$BACKEND\$\$/'$BACKEND_LOWERCASE'/' $target_file
+OS_VERSION=$(cat /etc/os-release | grep "^VERSION_ID=" | sed 's/VERSION_ID="\(.*\)"/\1/g' | tr -d [.])
+if [ "$BACKEND" == "TENSORRT" ]
+then
+    #install tensorrt
+    apt-key adv --fetch-keys https://ikatago-resources.oss-cn-beijing.aliyuncs.com/all/7fa2af80.pub
+    #echo "deb http://developer.download.nvidia.com/compute/cuda/repos/ubuntu${OS_VERSION}/x86_64 /" > /etc/apt/sources.list.d/cuda.list
+    #echo "deb http://developer.download.nvidia.com/compute/machine-learning/repos/ubuntu${OS_VERSION}/x86_64 /" > /etc/apt/sources.list.d/cuda_learn.list
+    echo "deb https://mirrors.aliyun.com/nvidia-cuda/ubuntu${OS_VERSION}/x86_64 /" > /etc/apt/sources.list.d/cuda.list
+    apt update
+    apt-get install -y libnvinfer8=8.2.0-1+cuda11.4
+fi
 
 mkdir -p ./work/data/bins
-for KATAGO_VERSION in $KATAGO_VERSIONS
-do
-    mv ./resources/gomoku-$KATAGO_VERSION-$PACKAGE ./work/data/bins/gomoku-$KATAGO_VERSION
-done
+mv ./resources/gomoku-$BACKEND ./work/data/bins/gomoku
 
 chmod +x ./work/*.sh
 chmod +x ./work/ikatago-server

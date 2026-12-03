@@ -1,15 +1,25 @@
 package katago
 
 import (
+	"bufio"
+	"crypto/md5"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"io"
 	"log"
+	"math"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Knetic/govaluate"
 	"github.com/kinfkong/ikatago-server/config"
 	"github.com/kinfkong/ikatago-server/utils"
 
@@ -18,39 +28,59 @@ import (
 
 // BinConfig the bin configs
 type BinConfig struct {
-	Name        string  `json:"name"`
-	Path        string  `json:"path"`
-	Runner      *string `json:"runner"`
-	Description *string `json:"description"`
-	Optional    bool    `json:"optional"`
+	Name           string  `json:"name"`
+	Path           string  `json:"path"`
+	Backend        *string `json:"backend"`
+	OverrideConfig *string `json:"overrideConfig"`
+	Runner         *string `json:"runner"`
+	Description    *string `json:"description"`
+	Optional       bool    `json:"optional"`
+	Display        *bool   `json:"display"`
 }
 
 // WeightConfig the bin configs
 type WeightConfig struct {
-	Name        string  `json:"name"`
-	Path        string  `json:"path"`
-	Description *string `json:"description"`
-	Optional    bool    `json:"optional"`
+	Name           string  `json:"name"`
+	Path           string  `json:"path"`
+	Description    *string `json:"description"`
+	OverrideConfig *string `json:"overrideConfig"`
+	Optional       bool    `json:"optional"`
+	Display        *bool   `json:"display"`
 }
 
 // ConfigConfig the bin configs
 type ConfigConfig struct {
-	Name        string  `json:"name"`
-	Path        string  `json:"path"`
-	Description *string `json:"description"`
-	Optional    bool    `json:"optional"`
+	Name                  string   `json:"name"`
+	Path                  string   `json:"path"`
+	OverrideConfig        *string  `json:"overrideConfig"`
+	IgnoreOverrideConfigs []string `json:"ignoreOverrideConfigs"`
+	Description           *string  `json:"description"`
+	Optional              bool     `json:"optional"`
+	Display               *bool    `json:"display"`
+}
+
+type ReadyCheckConfig struct {
+	SubCommandType  string `json:"subCommandType"`
+	Where           string `json:"Where"`
+	Characteristics string `json:"characteristics"`
 }
 
 // Manager managers the katagos
 type Manager struct {
-	Bins                        []BinConfig    `json:"bins"`
-	Weights                     []WeightConfig `json:"weights"`
-	Configs                     []ConfigConfig `json:"configs"`
-	DefaultBinName              string         `json:"defaultBinName"`
-	DefaultWeightName           string         `json:"defaultWeightName"`
-	DefaultConfigName           string         `json:"defaultConfigName"`
-	EnableWeightsDetectionInDir *string        `json:"enableWeightsDetectionInDir"`
-	CustomConfigDir             string         `json:"customConfigDir"`
+	EngineType                  string             `json:"engineType"`
+	Bins                        []BinConfig        `json:"bins"`
+	Weights                     []WeightConfig     `json:"weights"`
+	Configs                     []ConfigConfig     `json:"configs"`
+	DefaultBinName              string             `json:"defaultBinName"`
+	DefaultWeightName           string             `json:"defaultWeightName"`
+	DefaultConfigName           string             `json:"defaultConfigName"`
+	EnableWeightsDetectionInDir *string            `json:"enableWeightsDetectionInDir"`
+	CustomConfigDir             string             `json:"customConfigDir"`
+	UseGPUs                     *string            `json:"useGPUs"`
+	GPUDirectFormat             *string            `json:"gpuDirectFormat"`
+	CudaGpuDirectFormat         *string            `json:"cudaGpuDirectFormat"`
+	RunEnvs                     []string           `json:"runEnvs"`
+	ReadyChecks                 []ReadyCheckConfig `json:"readyChecks"`
 }
 
 var managerInstances map[string]*Manager = make(map[string]*Manager)
@@ -61,16 +91,49 @@ var weightsDetectionLock sync.Mutex
 func GetManager(engineType *string) *Manager {
 	managerMu.Lock()
 	defer managerMu.Unlock()
-	finalEngineType := "katago"
+	finalEngineType := "go"
 	if engineType != nil && len(*engineType) > 0 {
 		finalEngineType = *engineType
 	}
+	//fmt.Printf("trying to find engineType: %v", finalEngineType)
 	managerInstance := managerInstances[finalEngineType]
 	if managerInstance == nil {
-		managerInstance = NewManager(config.GetConfig().Sub(finalEngineType))
+		configSub := config.GetConfig().Sub(finalEngineType)
+		if configSub == nil && finalEngineType == "go" {
+			// for deprecated history reason
+			configSub = config.GetConfig().Sub("katago")
+		}
+		if configSub == nil {
+			return nil
+		}
+		managerInstance = NewManager(configSub)
 		if managerInstance == nil {
 			return nil
 		}
+		managerInstance.EngineType = finalEngineType
+		useGPUs := config.GetConfig().GetString("useGPUs")
+		if len(useGPUs) > 0 {
+			managerInstance.UseGPUs = &useGPUs
+		}
+		/*gpuDirectFormat := config.GetConfig().GetString("gpuDirectFormat")
+		if len(gpuDirectFormat) > 0 {
+			managerInstance.GPUDirectFormat = &gpuDirectFormat
+		}
+		cudaGpuDirectFormat := config.GetConfig().GetString("cudaGpuDirectFormat")
+		if len(cudaGpuDirectFormat) > 0 {
+			managerInstance.CudaGpuDirectFormat = &cudaGpuDirectFormat
+		}*/
+		// prepare the generated configs
+		// managerInstance.CleanUpAutoGeneratedConfigs()
+		for _, bin := range managerInstance.Bins {
+			for _, weight := range managerInstance.Weights {
+				for _, configItem := range managerInstance.Configs {
+					managerInstance.GeneralRealConfig(&bin.Name, &weight.Name, configItem)
+				}
+			}
+
+		}
+
 		managerInstances[finalEngineType] = managerInstance
 	}
 	return managerInstance
@@ -174,6 +237,276 @@ func NewManager(configObject *viper.Viper) *Manager {
 	return &manager
 }
 
+func toFloat(v interface{}) (float64, error) {
+	switch v := v.(type) {
+	case int:
+		return float64(v), nil
+	case int32:
+		return float64(v), nil
+	case int64:
+		return float64(v), nil
+	case float64:
+		return v, nil
+	case float32:
+		return float64(v), nil
+	case string:
+		v1, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return 0, err
+		}
+		return v1, nil
+	default:
+		return 0, errors.New("unsupported type")
+	}
+}
+
+func ComputeConfigs(srcFilePath string, overrideConfigs map[string]string, computeConfigs map[string]string) (map[string]string, error) {
+	file, err := os.Open(srcFilePath)
+	if err != nil {
+		log.Printf("ERROR: Failed reading file %s: %v", srcFilePath, err)
+		return nil, err
+	}
+	defer file.Close()
+	rd := bufio.NewReader(file)
+	configLineRegex := regexp.MustCompile("^\\s*([a-zA-Z0-9_\\-]+)\\s*=\\s*(.*)")
+	added := make(map[string]bool)
+	params := make(map[string]interface{})
+	for {
+		line, err := rd.ReadString('\n')
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			log.Printf("ERROR: failed reading line: %+v", err)
+			return nil, err
+		}
+		regexResult := configLineRegex.FindStringSubmatch(line)
+		if regexResult == nil || len(regexResult) != 3 {
+			// ignore
+		} else {
+			key := regexResult[1]
+			value := regexResult[2]
+			newValue, ok := overrideConfigs[key]
+			if ok {
+				// override
+				added[key] = true
+				params[key] = newValue
+			} else {
+				// check if should ignore
+				params[key] = value
+			}
+		}
+	}
+	for k, v := range overrideConfigs {
+		if !added[k] {
+			params[k] = v
+		}
+	}
+
+	functions := map[string]govaluate.ExpressionFunction{
+		"toInt": func(args ...interface{}) (interface{}, error) {
+			v1, err := toFloat(args[0])
+			if err != nil {
+				return nil, err
+			}
+			return math.Round(v1), nil
+		},
+		"toFloat": func(args ...interface{}) (interface{}, error) {
+			v1, err := toFloat(args[0])
+			if err != nil {
+				return nil, err
+			}
+			return v1, nil
+		},
+		"nextPowerOfTwo": func(args ...interface{}) (interface{}, error) {
+			v, err := toFloat(args[0])
+			if err != nil {
+				return nil, err
+			}
+			if v <= 0 {
+				return 1, nil
+			}
+			return math.Pow(2, math.Ceil(math.Log2(v))), nil
+		},
+		"min": func(args ...interface{}) (interface{}, error) {
+			if len(args) != 2 {
+				return nil, errors.New("min function requires 2 arguments")
+			}
+			v1, err := toFloat(args[0])
+			if err != nil {
+				return nil, err
+			}
+			v2, err := toFloat(args[1])
+			if err != nil {
+				return nil, err
+			}
+			if v1 < v2 {
+				return v1, nil
+			}
+			return v2, nil
+		},
+		"max": func(args ...interface{}) (interface{}, error) {
+			if len(args) != 2 {
+				return nil, errors.New("max function requires 2 arguments")
+			}
+			v1, err := toFloat(args[0])
+			if err != nil {
+				return nil, err
+			}
+			v2, err := toFloat(args[1])
+			if err != nil {
+				return nil, err
+			}
+			if v1 > v2 {
+				return v1, nil
+			}
+			return v2, nil
+		},
+	}
+	dependedVars := make(map[string]bool)
+	for k, expstr := range computeConfigs {
+		expression, err := govaluate.NewEvaluableExpressionWithFunctions(expstr, functions)
+		if err != nil {
+			log.Printf("DEBUG: failed to create expression: %v", err)
+			continue
+		}
+		// get the vars
+		vars := expression.Vars()
+		//log.Printf("DEBUG: vars: %v", dependedVars)
+		for _, v := range vars {
+			if v != k {
+				dependedVars[v] = true
+			}
+		}
+	}
+	//log.Printf("DEBUG: dependedVars: %v", dependedVars)
+	for k, expstr := range computeConfigs {
+		if !dependedVars[k] {
+			continue
+		}
+		expression, err := govaluate.NewEvaluableExpressionWithFunctions(expstr, functions)
+		if err != nil {
+			log.Printf("DEBUG: failed to create expression: %v", err)
+			continue
+		}
+		result, err := expression.Evaluate(params)
+		if err != nil {
+			log.Printf("DEBUG: failed to evaluate expression: %v", err)
+			continue
+		}
+		v := fmt.Sprintf("%v", result)
+		overrideConfigs[k] = v
+		params[k] = v
+	}
+
+	for k, expstr := range computeConfigs {
+		if dependedVars[k] {
+			continue
+		}
+		expression, err := govaluate.NewEvaluableExpressionWithFunctions(expstr, functions)
+		if err != nil {
+			log.Printf("DEBUG: failed to create expression: %v", err)
+			continue
+		}
+		result, err := expression.Evaluate(params)
+		if err != nil {
+			log.Printf("DEBUG: failed to evaluate expression: %v", err)
+			continue
+		}
+		v := fmt.Sprintf("%v", result)
+		overrideConfigs[k] = v
+		params[k] = v
+	}
+	return overrideConfigs, nil
+}
+
+func ModifyConfigFile(srcFilePath string, destFilePath string, igoreKeyPatterns []string, overrideConfigs map[string]string, computeConfigs map[string]string, ignoreOverrideConfigs []string) error {
+	overrideConfigs, err := ComputeConfigs(srcFilePath, overrideConfigs, computeConfigs)
+	if err != nil {
+		log.Printf("ERROR: failed to compute override configs: %v: coompute: %v err :%v", overrideConfigs, computeConfigs, err)
+		return err
+	}
+	for _, ioc := range ignoreOverrideConfigs {
+		delete(overrideConfigs, ioc)
+	}
+	file, err := os.Open(srcFilePath)
+	if err != nil {
+		log.Printf("ERROR: Failed reading file %s: %v", srcFilePath, err)
+		return err
+	}
+	defer file.Close()
+
+	err = os.MkdirAll(path.Dir(destFilePath), os.ModePerm)
+	if err != nil {
+		log.Printf("ERROR: Failed creating directory %s: %v", destFilePath, err)
+		return err
+	}
+
+	outputFile, err := os.Create(destFilePath)
+	if err != nil {
+		log.Printf("ERROR: Failed creating file %s: %v", destFilePath, err)
+		return err
+	}
+	defer outputFile.Close()
+	writer := bufio.NewWriter(outputFile)
+	// write the generated comments
+	writer.WriteString("# AUTO GENERATED CONFIG by ikatago-server\n")
+	writer.WriteString("# BASED ON FILE: " + srcFilePath + "\n")
+	writer.WriteString(fmt.Sprintf("# IGNORED CONFIG PATTERNS: %s\n", strings.Join(igoreKeyPatterns, " ")))
+	writer.WriteString("# OVERRIDE CONFIGS: \n")
+	for k, v := range overrideConfigs {
+		writer.WriteString(fmt.Sprintf("# %s = %s\n", k, v))
+	}
+	writer.WriteString("\n\n")
+
+	rd := bufio.NewReader(file)
+	configLineRegex := regexp.MustCompile("^\\s*([a-zA-Z0-9_\\-]+)\\s*=\\s*(.*)")
+	added := make(map[string]bool)
+	for {
+		line, err := rd.ReadString('\n')
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			log.Printf("ERROR: failed reading line: %+v", err)
+			return err
+		}
+		regexResult := configLineRegex.FindStringSubmatch(line)
+		if regexResult == nil || len(regexResult) != 3 {
+			// not matched, directly output the line
+			writer.WriteString(line)
+		} else {
+			key := regexResult[1]
+			value := regexResult[2]
+			newValue, ok := overrideConfigs[key]
+			if ok {
+				// override
+				added[key] = true
+				writer.WriteString(key + " = " + newValue + "\n")
+			} else {
+				// check if should ignore
+				ignored := false
+				for _, ignoreKeyPattern := range igoreKeyPatterns {
+					if matched, _ := regexp.MatchString(ignoreKeyPattern, key); matched {
+						ignored = true
+						break
+					}
+				}
+				if !ignored {
+					// directly output it
+					writer.WriteString(key + " = " + value + "\n")
+				}
+			}
+		}
+	}
+	for k, v := range overrideConfigs {
+		if !added[k] {
+			writer.WriteString(k + " = " + v + "\n")
+		}
+	}
+	writer.Flush()
+	return nil
+}
 func (m *Manager) addAutoDetectedWeights(dir string) {
 	weightsDetectionLock.Lock()
 	defer weightsDetectionLock.Unlock()
@@ -213,13 +546,65 @@ func (m *Manager) runDirectly(binPath string, subcommands []string) (*exec.Cmd, 
 	return cmd, nil
 }
 
-func (m *Manager) runByCmd(cmd string, subcommands []string) (*exec.Cmd, error) {
-	return exec.Command(cmd, subcommands...), nil
+func (m *Manager) runByCmd(cmdString string, subcommands []string) (*exec.Cmd, error) {
+	cmd := exec.Command(cmdString, subcommands...)
+	cmd.Env = os.Environ()
+	return cmd, nil
+}
+
+func ignoreOverrideConfig(overrideConfig string, ignoredPatterns []string) string {
+	overrides := strings.Split(overrideConfig, ",")
+	newOverrides := make([]string, 0)
+
+	for _, override := range overrides {
+		kv := strings.Split(strings.TrimSpace(override), "=")
+		if len(kv) != 2 {
+			continue
+		}
+		k := strings.TrimSpace(kv[0])
+		v := strings.TrimSpace(kv[1])
+		ignored := false
+		for _, pattern := range ignoredPatterns {
+			matched, _ := regexp.MatchString(pattern, k)
+			log.Printf("DEUBG: override config: %s pattern: %s, matched: %v", k, pattern, matched)
+			if matched {
+				ignored = true
+				break
+			}
+		}
+		if ignored {
+			continue
+		}
+		newOverrides = append(newOverrides, fmt.Sprintf("%s=%s", k, v))
+	}
+	return strings.Join(newOverrides, ",")
+}
+
+func (m *Manager) modifySubcommands(subcommands []string) []string {
+	newSubCommands := make([]string, 0)
+	for i := 0; i < len(subcommands); i++ {
+		if i+1 < len(subcommands) && subcommands[i] == "-override-config" {
+			patterns := []string{"^logFile$", "^logDir$", "^logDirDated$", "^logAllGTPCommunication$"}
+			if m.UseGPUs != nil {
+				patterns = append(patterns, ".*DeviceToUse.*", ".*gpuToUse.*", "numNNServerThreadsPerModel")
+			}
+			newOverride := ignoreOverrideConfig(subcommands[i+1], patterns)
+			if len(newOverride) > 0 {
+				newSubCommands = append(newSubCommands, "-override-config")
+				newSubCommands = append(newSubCommands, newOverride)
+			}
+			i++
+		} else {
+			newSubCommands = append(newSubCommands, subcommands[i])
+		}
+	}
+	return newSubCommands
 }
 
 // Run runs the katago
 func (m *Manager) Run(binName string, subcommands []string) (*exec.Cmd, error) {
-
+	subcommands = m.modifySubcommands(subcommands)
+	// log.Printf("DEBUG: the subcommands: %v", subcommands)
 	var binConfig *BinConfig = nil
 
 	for _, item := range m.Bins {
@@ -246,6 +631,18 @@ func (m *Manager) Run(binName string, subcommands []string) (*exec.Cmd, error) {
 	}
 }
 
+func (m *Manager) CreateKatagoReadyCheker(subCommandType string) *ReadyChecker {
+	for _, checkConfig := range m.ReadyChecks {
+		if checkConfig.SubCommandType == subCommandType {
+			return &ReadyChecker{
+				Where:           checkConfig.Where,
+				Characteristics: checkConfig.Characteristics,
+			}
+		}
+	}
+	return nil
+}
+
 // IsAvailableResource checks if the resource is available or not
 func (m *Manager) IsAvailableResource(item interface{}) bool {
 	if v, ok := item.(BinConfig); ok {
@@ -258,4 +655,299 @@ func (m *Manager) IsAvailableResource(item interface{}) bool {
 		return utils.FileExists(v.Path)
 	}
 	return false
+}
+func (m *Manager) findConfigChanges(engineNamePtr *string, configOverrides map[string]string) (ignoreKeyPatterns []string, overrideConfigs map[string]string) {
+	// engineType := m.EngineType
+	overrideConfigs = make(map[string]string)
+	ignoreKeyPatterns = make([]string, 0)
+	for k, v := range configOverrides {
+		overrideConfigs[k] = v
+	}
+
+	engineName := m.DefaultBinName
+
+	if engineNamePtr != nil {
+		engineName = *engineNamePtr
+	}
+	// File logs copy every GTP response, including the kata-raw-human-nn matrix.
+	// Drop the path keys and force the GTP log flag off so a custom config or
+	// bin override cannot open a log file.
+	for _, key := range []string{"logFile", "logDir", "logDirDated"} {
+		delete(overrideConfigs, key)
+	}
+	ignoreKeyPatterns = append(ignoreKeyPatterns, "^logFile$", "^logDir$", "^logDirDated$")
+	overrideConfigs["logAllGTPCommunication"] = "false"
+	if m.UseGPUs == nil {
+		return
+	}
+	// for gpu limitations
+	gpus := strings.Split(*m.UseGPUs, ",")
+	for i := range gpus {
+		gpus[i] = strings.TrimSpace(gpus[i])
+	}
+	ignoreKeyPatterns = append(ignoreKeyPatterns, ".*DeviceToUse.*")
+	ignoreKeyPatterns = append(ignoreKeyPatterns, ".*gpuToUse.*")
+	overrideConfigs["numNNServerThreadsPerModel"] = strconv.Itoa(len(gpus))
+	// get the backend from engine type
+	backendType := "opencl"
+	for _, bin := range m.Bins {
+		if bin.Name == engineName {
+			if bin.Backend != nil {
+				backendType = *bin.Backend
+			}
+		}
+	}
+	for i, gpu := range gpus {
+		overrideConfigs[backendType+"DeviceToUseThread"+strconv.Itoa(i)] = gpu
+	}
+	if m.GPUDirectFormat != nil && *m.GPUDirectFormat != "" {
+		// GPUDirectFormat = "2#ws://localhost:6006/%s?compress=1&batchSize=32
+		/*
+			gpuDirectToUseThread0=ws://localhost:6006/0?compress=1&batchSize=32
+			gpuDirectToUseThread1=ws://localhost:6006/0?compress=1&batchSize=32
+			numGPUDirectServerThreadsPerModel=2
+		*/
+		items := strings.Split(*m.GPUDirectFormat, "#")
+		if len(items) == 2 {
+			threadNumPerGPU, err := strconv.Atoi(items[0])
+			if err == nil {
+				overrideConfigs["numGPUDirectServerThreadsPerModel"] = strconv.Itoa(threadNumPerGPU * len(gpus))
+				for i, gpu := range gpus {
+					for j := 0; j < threadNumPerGPU; j++ {
+						overrideConfigs["gpuDirectToUseThread"+strconv.Itoa(i*threadNumPerGPU+j)] = fmt.Sprintf(items[1], gpu)
+					}
+				}
+			}
+		}
+	}
+	if m.CudaGpuDirectFormat != nil && *m.CudaGpuDirectFormat != "" {
+		items := strings.Split(*m.CudaGpuDirectFormat, "#")
+		if len(items) == 2 {
+			threadNumPerGPU, err := strconv.Atoi(items[0])
+			if err == nil {
+				overrideConfigs["cuda_numGPUDirectServerThreadsPerModel"] = strconv.Itoa(threadNumPerGPU * len(gpus))
+				for i, gpu := range gpus {
+					for j := 0; j < threadNumPerGPU; j++ {
+						overrideConfigs["cuda_gpuDirectToUseThread"+strconv.Itoa(i*threadNumPerGPU+j)] = fmt.Sprintf(items[1], gpu)
+					}
+				}
+			}
+		}
+		overrideConfigs["gpuDirectGpuSets"] = "default,cuda"
+	}
+	return
+}
+
+func md5sumOfFile(filePath string) (string, error) {
+	file, err := os.Open(filePath)
+	if err != nil {
+		return "", err
+	}
+
+	defer file.Close()
+
+	hash := md5.New()
+	_, err = io.Copy(hash, file)
+
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func getMD5Hash(text string) string {
+	hash := md5.Sum([]byte(text))
+	return hex.EncodeToString(hash[:])
+}
+
+func (m *Manager) GeneralRealConfigForCustomConfigFile(engineNamePtr *string, weightNamePtr *string, configFile string) string {
+	overrideConfigs := make(map[string]string)
+	computeConfigs := make(map[string]string)
+
+	engineName := m.DefaultBinName
+	if engineNamePtr != nil {
+		engineName = *engineNamePtr
+	}
+
+	weightName := m.DefaultWeightName
+	if weightNamePtr != nil {
+		weightName = *weightNamePtr
+	}
+
+	for _, bin := range m.Bins {
+		if bin.Name == engineName {
+			if bin.OverrideConfig != nil {
+				overrides := strings.Split(*bin.OverrideConfig, ",")
+				for _, override := range overrides {
+					kv := strings.Split(override, "=")
+					if len(kv) == 2 {
+						k := strings.TrimSpace(kv[0])
+						v := strings.TrimSpace(kv[1])
+						if strings.HasPrefix(k, "@computed_") {
+							computeConfigs[strings.TrimPrefix(k, "@computed_")] = v
+						} else {
+							overrideConfigs[k] = v
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for _, weight := range m.Weights {
+		if weight.Name == weightName {
+			if weight.OverrideConfig != nil {
+				overrides := strings.Split(*weight.OverrideConfig, ",")
+				for _, override := range overrides {
+					kv := strings.Split(override, "=")
+					if len(kv) == 2 {
+						k := strings.TrimSpace(kv[0])
+						v := strings.TrimSpace(kv[1])
+						if strings.HasPrefix(k, "@computed_") {
+							computeConfigs[strings.TrimPrefix(k, "@computed_")] = v
+						} else {
+							overrideConfigs[k] = v
+						}
+					}
+				}
+			}
+		}
+	}
+
+	ignoreKeyPatterns, overrideConfigs := m.findConfigChanges(engineNamePtr, overrideConfigs)
+	if len(ignoreKeyPatterns) == 0 && len(overrideConfigs) == 0 {
+		// nothing changed, return the original file
+		return configFile
+	}
+	// calculate the destination of the file
+	// calculate the MD5 of the origin file
+	md5File, err := md5sumOfFile(configFile)
+	if err != nil {
+		log.Printf("ERROR failed to get md5sum of file %s: %v", configFile, err)
+		return configFile
+	}
+	fileKey := fmt.Sprintf("file: %s ignoreKeyPatterns:%+v overrideConfigs: %+v computeConfigs: %+v ignoreOverrideConfigs: %+v", md5File, ignoreKeyPatterns, overrideConfigs, computeConfigs, make([]string, 0))
+	md5short := getMD5Hash(fileKey)
+	baseName := strings.TrimSuffix(filepath.Base(configFile), filepath.Ext(configFile))
+	destFileName := path.Dir(configFile) + "/auto-gen/" + baseName + "_" + md5short[:8] + filepath.Ext(configFile)
+	if utils.FileExists(destFileName) {
+		// dest file already exists
+		// log.Printf("INFO: generated file: %s already exists", destFileName)
+		return destFileName
+	}
+	err = ModifyConfigFile(configFile, destFileName, ignoreKeyPatterns, overrideConfigs, computeConfigs, nil)
+	if err != nil {
+		log.Printf("ERROR failed to modify configFile: %s err: %+v", configFile, err)
+		return configFile
+	} else {
+		log.Printf("INFO generated configFile: %s", destFileName)
+	}
+	return destFileName
+}
+func (m *Manager) CleanUpAutoGeneratedConfigs() {
+	for _, configItem := range m.Configs {
+		dirName := path.Dir(configItem.Path) + "/auto-gen/"
+		if utils.DirectoryExists(dirName) {
+			os.RemoveAll(dirName)
+		}
+	}
+}
+func (m *Manager) GeneralRealConfig(engineNamePtr *string, weightNamePtr *string, configItem ConfigConfig) string {
+	configFile := configItem.Path
+	overrideConfigs := make(map[string]string)
+	computeConfigs := make(map[string]string)
+
+	engineName := m.DefaultBinName
+	if engineNamePtr != nil {
+		engineName = *engineNamePtr
+	}
+	weightName := m.DefaultWeightName
+	if weightNamePtr != nil {
+		weightName = *weightNamePtr
+	}
+
+	if configItem.OverrideConfig != nil {
+		overrides := strings.Split(*configItem.OverrideConfig, ",")
+		for _, override := range overrides {
+			kv := strings.Split(override, "=")
+			if len(kv) == 2 {
+				k := strings.TrimSpace(kv[0])
+				v := strings.TrimSpace(kv[1])
+				if strings.HasPrefix(k, "@computed_") {
+					computeConfigs[strings.TrimPrefix(k, "@computed_")] = v
+				} else {
+					overrideConfigs[k] = v
+				}
+			}
+		}
+	}
+	for _, bin := range m.Bins {
+		if bin.Name == engineName {
+			if bin.OverrideConfig != nil {
+				overrides := strings.Split(*bin.OverrideConfig, ",")
+				for _, override := range overrides {
+					kv := strings.Split(override, "=")
+					if len(kv) == 2 {
+						k := strings.TrimSpace(kv[0])
+						v := strings.TrimSpace(kv[1])
+						if strings.HasPrefix(k, "@computed_") {
+							computeConfigs[strings.TrimPrefix(k, "@computed_")] = v
+						} else {
+							overrideConfigs[k] = v
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for _, weight := range m.Weights {
+		if weight.Name == weightName {
+			if weight.OverrideConfig != nil {
+				overrides := strings.Split(*weight.OverrideConfig, ",")
+				for _, override := range overrides {
+					kv := strings.Split(override, "=")
+					if len(kv) == 2 {
+						k := strings.TrimSpace(kv[0])
+						v := strings.TrimSpace(kv[1])
+						if strings.HasPrefix(k, "@computed_") {
+							computeConfigs[strings.TrimPrefix(k, "@computed_")] = v
+						} else {
+							overrideConfigs[k] = v
+						}
+					}
+				}
+			}
+		}
+	}
+
+	ignoreKeyPatterns, overrideConfigs := m.findConfigChanges(engineNamePtr, overrideConfigs)
+	if len(ignoreKeyPatterns) == 0 && len(overrideConfigs) == 0 {
+		// nothing changed, return the original file
+		return configFile
+	}
+	// calculate the destination of the file
+	// calculate the MD5 of the origin file
+	md5File, err := md5sumOfFile(configFile)
+	if err != nil {
+		log.Printf("ERROR failed to get md5sum of file %s: %v", configFile, err)
+		return configFile
+	}
+	fileKey := fmt.Sprintf("file: %s ignoreKeyPatterns:%+v overrideConfigs: %+v computeConfigs: %+v ignoreOverrideConfigs: %+v", md5File, ignoreKeyPatterns, overrideConfigs, computeConfigs, configItem.IgnoreOverrideConfigs)
+	md5short := getMD5Hash(fileKey)
+	baseName := strings.TrimSuffix(filepath.Base(configFile), filepath.Ext(configFile))
+	destFileName := path.Dir(configFile) + "/auto-gen/" + baseName + "_" + md5short[:8] + filepath.Ext(configFile)
+	if utils.FileExists(destFileName) {
+		// dest file already exists
+		log.Printf("INFO: generated file: %s already exists", destFileName)
+		return destFileName
+	}
+	err = ModifyConfigFile(configFile, destFileName, ignoreKeyPatterns, overrideConfigs, computeConfigs, configItem.IgnoreOverrideConfigs)
+	if err != nil {
+		log.Printf("ERROR failed to modify configFile: %s err: %+v", configFile, err)
+		return configFile
+	} else {
+		log.Printf("INFO generated configFile: %s", destFileName)
+	}
+	return destFileName
 }

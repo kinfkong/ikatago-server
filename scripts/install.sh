@@ -12,6 +12,11 @@ if [ "$THREAD_NUM" == "" ]
 then
     THREAD_NUM="AUTO"
 fi
+TENSORRT_REPO=$3
+if [ "$TENSORRT_REPO" == "" ]
+then
+    TENSORRT_REPO="AUTO"
+fi
 
 OS_NAME=$(cat /etc/os-release | grep "^NAME=" | sed 's/NAME="\(.*\)"/\1/g')
 OS_VERSION=$(cat /etc/os-release | grep "^VERSION_ID=" | sed 's/VERSION_ID="\(.*\)"/\1/g' | tr -d [.])
@@ -24,9 +29,9 @@ then
 fi
 OS_NAME="ubuntu"
 
-if [ "$OS_VERSION" != "1804" -a "$OS_VERSION" != "2004" ]
+if [[ "$OS_VERSION" != "1804" && "$OS_VERSION" != "2004" && "$OS_VERSION" != "2204" ]]
 then
-    echo "Failed to installed. Only Ubuntu 18.04 or Ubuntu 20.04 are supported. Current is " + $OS_NAME + " " + $OS_VERSION
+    echo "Failed to installed. Only Ubuntu 18.04 or Ubuntu 20.04 or 22.04 are supported. Current is " + $OS_NAME + " " + $OS_VERSION
     exit -1
 fi
 
@@ -37,9 +42,9 @@ then
 else
     CUDA_VERSION=$(nvidia-smi -q | grep "CUDA Version" | sed "s/^CUDA Version.*:[^0-9]*\(.*\)\.\(.*\)\.*$/\1.\2/g")
 fi
-if [[ "$CUDA_VERSION" != "11."* ]]
+if [[ "$CUDA_VERSION" != "11."* && "$CUDA_VERSION" != "12."* ]]
 then
-   echo "Only Cuda 11.x are supported. Current is: " + $CUDA_VERSION
+   echo "Only Cuda 11.x or 12.x are supported. Current is: " + $CUDA_VERSION
    exit -1
 fi
 
@@ -62,7 +67,7 @@ then
 fi
 
 ENV_NAME=$OS_NAME-$OS_VERSION-cuda-$CUDA_VERSION
-KATAGO_VERSIONS="1.10"
+KATAGO_VERSIONS="1.11.0"
 GPU_NUM=$(($(nvidia-smi -q | grep "Attached GPUs" | cut -d':' -f2)))
 echo "System Env: " $ENV_NAME
 echo "GPU Info: " $GPU_NAME x $GPU_NUM
@@ -114,7 +119,7 @@ do
 done
 
 echo "Downloading weights..."
-update_file ./resources/weights.zip $DATA_DOWNLOAD_URL/weights.zip 6154da3f872cbbdce4227772e998a6c0
+update_file ./resources/weights.zip $DATA_DOWNLOAD_URL/weights.zip 68015604d4333a9c3122dd80d6da4047
 if [ $? -ne 0 ]
 then
     echo "Failed to download the weights."
@@ -128,7 +133,7 @@ then
     exit -1
 fi
 echo "Downloading work..."
-update_file ./resources/linux-work.zip $DATA_DOWNLOAD_URL/linux-work.zip dc4a0274a2bc0fbcbd3ca2ee1fddf07c
+update_file ./resources/linux-work.zip $DATA_DOWNLOAD_URL/linux-work.zip 1158e8a7ffb2817827201b5be8ac15ca
 if [ $? -ne 0 ]
 then
     echo "Failed to download the work."
@@ -174,10 +179,16 @@ done
 
 if [ "$BACKEND_TYPE" == "TENSORRT" ]
 then
-    #install tensorrt
     apt-key adv --fetch-keys https://ikatago-resources.oss-cn-beijing.aliyuncs.com/all/7fa2af80.pub
-    echo "deb http://developer.download.nvidia.com/compute/cuda/repos/ubuntu${OS_VERSION}/x86_64 /" > /etc/apt/sources.list.d/cuda.list
-    echo "deb http://developer.download.nvidia.com/compute/machine-learning/repos/ubuntu${OS_VERSION}/x86_64 /" > /etc/apt/sources.list.d/cuda_learn.list
+    #install tensorrt
+    if [ "$TENSORRT_REPO" == "ALI" ]
+    then
+        echo "deb https://mirrors.aliyun.com/nvidia-cuda/ubuntu${OS_VERSION}/x86_64 /" > /etc/apt/sources.list.d/cuda.list
+        apt-key adv --keyserver keyserver.ubuntu.com --recv-keys A4B469963BF863CC
+    else    
+        echo "deb http://developer.download.nvidia.com/compute/cuda/repos/ubuntu${OS_VERSION}/x86_64 /" > /etc/apt/sources.list.d/cuda.list
+        echo "deb http://developer.download.nvidia.com/compute/machine-learning/repos/ubuntu${OS_VERSION}/x86_64 /" > /etc/apt/sources.list.d/cuda_learn.list
+    fi
     apt update
     apt-get install -y libnvinfer8=8.2.0-1+cuda11.4
     # modify config

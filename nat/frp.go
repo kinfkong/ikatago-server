@@ -74,7 +74,10 @@ var (
 
 // do some stuff
 var _ = func() error {
-	os.Setenv("KNAT_AUTOGEN_TUNNEL_NAME", myutils.RandStringRunes(16))
+	tunnelName := myutils.RandStringRunes(16) + "_" + strconv.Itoa(os.Getpid())
+
+	//syslog.Printf("DEBUG generated frp tunnelName: %s", tunnelName)
+	os.Setenv("KNAT_AUTOGEN_TUNNEL_NAME", tunnelName)
 	if os.Getenv("KNAT_SERVER_ADDR") == "" {
 		os.Setenv("KNAT_SERVER_ADDR", "xx.xx.xx.xx")
 	}
@@ -106,7 +109,7 @@ var rootCmd = &cobra.Command{
 		// Do not show command usage here.
 		err := runClient(cfgFile)
 		if err != nil {
-			fmt.Println(err)
+			fmt.Printf("failed run frp client: %+v", err)
 			os.Exit(1)
 		}
 		return nil
@@ -340,6 +343,10 @@ func (frp *FRP) waitUntilReady(timeout int) error {
 						}
 						if len(host) == 0 {
 							host = runningService.GetClientCommonConf().ServerAddr
+						}
+
+						if os.Getenv("OVERRIDE_KNAT_SERVER_ADDR") != "" {
+							host = os.Getenv("OVERRIDE_KNAT_SERVER_ADDR")
 						}
 
 						if frp.Port != port || frp.Host != host {

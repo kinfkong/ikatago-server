@@ -3,9 +3,9 @@ server:
   
 katago:
   bins:
-    - name: katago-1.10
-      path: ./data/bins/katago-1.10/run-katago.sh
-      description: v1.10版本的katago
+    - name: katago-1.11.0
+      path: ./data/bins/katago-1.11.0/run-katago.sh
+      description: v1.11.0版本的katago
   weights:
     - name: 20b
       path: ./data/weights/20b.bin.gz
@@ -35,25 +35,31 @@ katago:
       path: ./data/configs/default_gtp.cfg
       description: 默认配置
     - name: 2stones_handicap
-      path: ./data/configs/2stones_handicap.cfg
+      path: ./data/configs/default_gtp.cfg
+      overrideConfig: maxVisits=50000,allowResignation=false,resignThreshold=-0.99,playoutDoublingAdvantage=0.38
       description: 让子棋让2子配置
     - name: 3stones_handicap
-      path: ./data/configs/3stones_handicap.cfg
+      path: ./data/configs/default_gtp.cfg
+      overrideConfig: maxVisits=50000,allowResignation=false,resignThreshold=-0.99,playoutDoublingAdvantage=0.7
       description: 让子棋让3子配置
     - name: 4stones_handicap
-      path: ./data/configs/4stones_handicap.cfg
+      path: ./data/configs/default_gtp.cfg
+      overrideConfig: maxVisits=50000,allowResignation=false,resignThreshold=-0.99,playoutDoublingAdvantage=1.38
       description: 让子棋让4子配置
     - name: 5stones_handicap
-      path: ./data/configs/5stones_handicap.cfg
+      path: ./data/configs/default_gtp.cfg
+      overrideConfig: maxVisits=50000,allowResignation=false,resignThreshold=-0.99,playoutDoublingAdvantage=2
       description: 让子棋让5子配置
     - name: 6stones_handicap
-      path: ./data/configs/6stones_handicap.cfg
+      path: ./data/configs/default_gtp.cfg
+      overrideConfig: maxVisits=50000,allowResignation=false,resignThreshold=-0.99,playoutDoublingAdvantage=2.38
       description: 让子棋让6子配置
     - name: 7+stones_handicap
-      path: ./data/configs/7+stones_handicap.cfg
+      path: ./data/configs/default_gtp.cfg
+      overrideConfig: maxVisits=50000,allowResignation=false,resignThreshold=-0.99,playoutDoublingAdvantage=2.65,analysisWideRootNoise=0.06
       description: 让子棋让7子及以上的配置
 
-  defaultBinName: katago-1.10
+  defaultBinName: katago-1.11.0
   defaultWeightName: 40b
   defaultConfigName: default_gtp 
   customConfigDir: ./user-data
@@ -72,6 +78,3 @@ nats: # only the name configured in "user_nat" will be used
 
 users:
   file: ./userlist.txt
-
-report:
-  url: http://8.130.167.86:8080/api/ikatago/report-log/batch

@@ -19,6 +19,7 @@ import (
 	"github.com/kinfkong/ikatago-server/model"
 	"github.com/kinfkong/ikatago-server/nat"
 	"github.com/kinfkong/ikatago-server/platform"
+	"github.com/kinfkong/ikatago-server/precache"
 	"github.com/kinfkong/ikatago-server/sshd"
 	"github.com/kinfkong/ikatago-server/storage"
 	"github.com/kinfkong/ikatago-server/utils"
@@ -38,17 +39,17 @@ func validatePlatform(platform *platform.Platform) error {
 	}
 	pwd, err := os.Getwd()
 	if err != nil {
-		log.Println(err)
+		log.Printf("failed to get wd: %+v", err)
 	}
 	if platform.Name == "aistudio-8v" {
 		return errors.New("invalid_token")
 	}
-	if platform.Name == "all" {
+	/*if platform.Name == "all" {
 		// forbits the aistudio platform
 		if strings.HasPrefix(pwd, "/home/aistudio") || strings.HasPrefix(pwd, "/tmp") {
 			return errors.New("invalid_token")
 		}
-	}
+	}*/
 	if platform.Name == "colab" {
 		// only works for content
 		if !strings.HasPrefix(pwd, "/content") {
@@ -194,11 +195,11 @@ func main() {
 	}
 
 	// check the supported engines
-	if config.GetConfig().Sub("katago") != nil {
-		engineType := "katago"
+	if config.GetConfig().Sub("go") != nil || config.GetConfig().Sub("katago") != nil {
+		engineType := "go"
 		katagoManager := katago.GetManager(&engineType)
 		if katagoManager == nil {
-			log.Fatal("katago config seems wrong...")
+			log.Fatal("go config seems wrong...")
 		}
 	}
 	if config.GetConfig().Sub("gomoku") != nil {
@@ -265,24 +266,11 @@ func main() {
 	fmt.Printf("\n")
 
 	fmt.Printf("Congratulations! Now ikatago-server is running successfully, waiting for your requests ...\n\n")
-	/*go func() {
-		for {
-			cmds := utils.GetCmdManager().GetAllCmdInfo()
-			if len(cmds) > 0 {
-				for _, cmd := range cmds {
-					err := utils.GetCmdManager().KillCommand(cmd.ID)
-					if err != nil {
-						log.Printf("ERROR failed to kill commnad: %+v", err)
-					}
-				}
-			}
-			time.Sleep(time.Second)
-		}
-	}()*/
 	// start reporting
 	if daemon.GetService().IsDaemonAvailable() {
 		go daemon.GetService().StartDaemonReport()
 	}
+	go precache.GetService().RunPrecaches()
 	for {
 		// wait for the services
 		time.Sleep(1000 * time.Millisecond)

@@ -9,9 +9,12 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/gliderlabs/ssh"
 	"github.com/kinfkong/ikatago-server/config"
+	"github.com/kinfkong/ikatago-server/katago"
+	"github.com/kinfkong/ikatago-server/preload"
 	"github.com/kinfkong/ikatago-server/utils"
 )
 
@@ -21,11 +24,17 @@ type UserInfo struct {
 	Password string `json:"password"`
 }
 
+type SSHCommandHandlerResult struct {
+	ClientID  *string
+	ExtraInfo *string
+	Cmd       *exec.Cmd
+}
+
 // Users all the sshd users
 var Users []UserInfo
 
 // SSHCommandHandler the ssh command handler
-type SSHCommandHandler func(ssh.Session, ...string) (*exec.Cmd, error)
+type SSHCommandHandler func(ssh.Session, ...string) (*SSHCommandHandlerResult, error)
 
 // Handlers all the sshd handlers
 var Handlers map[string]SSHCommandHandler = make(map[string]SSHCommandHandler)
@@ -84,46 +93,90 @@ func readUsers(filename string) []UserInfo {
 func RunAsync() error {
 	Users = readUsers(config.GetConfig().GetString("users.file"))
 	ssh.Handle(func(s ssh.Session) {
+
 		defer s.Exit(0)
 		cmds := s.Command()
 		if len(cmds) == 0 {
 			io.WriteString(s, "No command found.\n")
 			return
 		}
-		handler, ok := Handlers[cmds[0]]
+		cmdName := cmds[0]
+		handler, ok := Handlers[cmdName]
 		if !ok {
 			io.WriteString(s, fmt.Sprintf("command [%s] is not supported.\n", cmds[0]))
 			return
 		}
 		log.Printf("INFO user[%s] executing cmd: %+v\n", s.User(), cmds)
-		cmd, err := handler(s, cmds[1:]...)
+
+		handlerResult, err := handler(s, cmds[1:]...)
 		if err != nil {
 			io.WriteString(s, fmt.Sprintf("Something error happens...\nerr:%+v\n", err))
 			log.Printf("INFO user [%s] session done\n", s.User())
 			return
 		}
-		if cmd == nil {
+
+		if handlerResult == nil || handlerResult.Cmd == nil {
 			// nothing to do
 			log.Printf("INFO user [%s] session done\n", s.User())
 			return
 		}
 		username := s.User()
-		extCmd, err := utils.GetCmdManager().PrepareCommand(&username, "katago", cmd)
+
+		extCmd, err := utils.GetCmdManager().PrepareCommand(utils.PrepareCommandArgs{
+			ExtraInfo:   handlerResult.ExtraInfo,
+			Username:    &username,
+			Cmd:         handlerResult.Cmd,
+			ClientID:    handlerResult.ClientID,
+			CommandType: "katago",
+		})
 		if err != nil {
 			log.Printf("INFO user [%s] session done\n", s.User())
-			log.Println(err)
 			return
 		}
-		extCmd.OnClientClosed = func(_ error) {
-			err = utils.GetCmdManager().KillCommand(extCmd.ID)
+
+		// before running the command, change the power limit if possible
+		stillRunning := true
+		if cmdName == "run-katago" {
+			err = katago.ChangePowerLimit()
 			if err != nil {
-				log.Printf("ERROR failed to kill cmmand: %+v", err)
+				fmt.Printf("WARNING: failed to change to power limit: %+v", err)
 			}
+			// try again after 10 seconds
+			go func() {
+				time.Sleep(10 * time.Second)
+				if stillRunning {
+					katago.ChangePowerLimit()
+				}
+				time.Sleep(20 * time.Second)
+				if stillRunning {
+					katago.ChangePowerLimit()
+				}
+				time.Sleep(60 * time.Second)
+				if stillRunning {
+					katago.ChangePowerLimit()
+				}
+			}()
 		}
-		err = utils.GetCmdManager().RunCommand(extCmd)
+		go func() {
+			// keep checking if the client closed the connection
+			for {
+				// log.Printf("begin checking the client connection...")
+				if !stillRunning {
+					break
+				}
+				if extCmd.ClientClosed {
+					log.Printf("DETECTED client closed the connection, killing the command: %+v\n", extCmd.ID)
+					utils.GetCmdManager().KillCommand(extCmd.ID)
+				}
+				time.Sleep(1 * time.Second)
+			}
+		}()
+		err = preload.GetService().RunOrAttach(extCmd)
 		if err != nil {
-			log.Println(err)
+			// report failed to the cluster
+			log.Printf("run cmd done with error: %+v\n", err)
 		}
+		stillRunning = false
 		log.Printf("INFO user [%s] session done\n", username)
 	})
 
@@ -138,6 +191,7 @@ func RunAsync() error {
 	publicKeyAuthOption := ssh.PublicKeyAuth(func(ctx ssh.Context, key ssh.PublicKey) bool {
 		publicKeyInConfig := config.GetConfig().GetString("auth.publicKey")
 		if publicKeyInConfig == "" {
+			log.Printf("no public key in config")
 			return false
 		}
 		pubKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(publicKeyInConfig))

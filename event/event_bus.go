@@ -36,23 +36,23 @@ type Bus interface {
 // EventBus - box for handlers and callbacks.
 type EventBus struct {
 	handlers map[string][]*eventHandler
-	lock     RecursiveMutex // a lock for the map
+	lock     sync.Mutex // a lock for the map
 	wg       sync.WaitGroup
 }
 
 type eventHandler struct {
-	callBack       reflect.Value
-	flagOnce       bool
-	async          bool
-	transactional  bool
-	RecursiveMutex // lock for an event handler - useful for running async callbacks serially
+	callBack      reflect.Value
+	flagOnce      bool
+	async         bool
+	transactional bool
+	sync.Mutex    // lock for an event handler - useful for running async callbacks serially
 }
 
 // New returns new EventBus with empty handlers.
 func New() Bus {
 	b := &EventBus{
 		make(map[string][]*eventHandler),
-		RecursiveMutex{},
+		sync.Mutex{},
 		sync.WaitGroup{},
 	}
 	return Bus(b)
@@ -73,7 +73,7 @@ func (bus *EventBus) doSubscribe(topic string, fn interface{}, handler *eventHan
 // Returns error if `fn` is not a function.
 func (bus *EventBus) Subscribe(topic string, fn interface{}) error {
 	return bus.doSubscribe(topic, fn, &eventHandler{
-		reflect.ValueOf(fn), false, false, false, RecursiveMutex{},
+		reflect.ValueOf(fn), false, false, false, sync.Mutex{},
 	})
 }
 
@@ -83,7 +83,7 @@ func (bus *EventBus) Subscribe(topic string, fn interface{}) error {
 // Returns error if `fn` is not a function.
 func (bus *EventBus) SubscribeAsync(topic string, fn interface{}, transactional bool) error {
 	return bus.doSubscribe(topic, fn, &eventHandler{
-		reflect.ValueOf(fn), false, true, transactional, RecursiveMutex{},
+		reflect.ValueOf(fn), false, true, transactional, sync.Mutex{},
 	})
 }
 
@@ -91,7 +91,7 @@ func (bus *EventBus) SubscribeAsync(topic string, fn interface{}, transactional 
 // Returns error if `fn` is not a function.
 func (bus *EventBus) SubscribeOnce(topic string, fn interface{}) error {
 	return bus.doSubscribe(topic, fn, &eventHandler{
-		reflect.ValueOf(fn), true, false, false, RecursiveMutex{},
+		reflect.ValueOf(fn), true, false, false, sync.Mutex{},
 	})
 }
 
@@ -100,7 +100,7 @@ func (bus *EventBus) SubscribeOnce(topic string, fn interface{}) error {
 // Returns error if `fn` is not a function.
 func (bus *EventBus) SubscribeOnceAsync(topic string, fn interface{}) error {
 	return bus.doSubscribe(topic, fn, &eventHandler{
-		reflect.ValueOf(fn), true, true, false, RecursiveMutex{},
+		reflect.ValueOf(fn), true, true, false, sync.Mutex{},
 	})
 }
 
@@ -129,6 +129,27 @@ func (bus *EventBus) Unsubscribe(topic string, handler interface{}) error {
 
 // Publish executes callback defined for a topic. Any additional argument will be transferred to the callback.
 func (bus *EventBus) Publish(topic string, args ...interface{}) {
+	handlers := bus.getHandlers(topic)
+	if handlers == nil {
+		return
+	}
+	for i, handler := range handlers {
+		if handler.flagOnce {
+			bus.removeHandlerWithLock(topic, i)
+		}
+		if !handler.async {
+			bus.doPublish(handler, topic, args...)
+		} else {
+			bus.wg.Add(1)
+			if handler.transactional {
+				handler.Lock()
+			}
+			go bus.doPublishAsync(handler, topic, args...)
+		}
+	}
+}
+
+func (bus *EventBus) getHandlers(topic string) []*eventHandler {
 	bus.lock.Lock() // will unlock if handler is not found or always after setUpPublish
 	defer bus.lock.Unlock()
 	if handlers, ok := bus.handlers[topic]; ok && 0 < len(handlers) {
@@ -136,21 +157,9 @@ func (bus *EventBus) Publish(topic string, args ...interface{}) {
 		// so make a copy and iterate the copied slice.
 		copyHandlers := make([]*eventHandler, 0, len(handlers))
 		copyHandlers = append(copyHandlers, handlers...)
-		for i, handler := range copyHandlers {
-			if handler.flagOnce {
-				bus.removeHandler(topic, i)
-			}
-			if !handler.async {
-				bus.doPublish(handler, topic, args...)
-			} else {
-				bus.wg.Add(1)
-				if handler.transactional {
-					handler.Lock()
-				}
-				go bus.doPublishAsync(handler, topic, args...)
-			}
-		}
+		return copyHandlers
 	}
+	return nil
 }
 
 func (bus *EventBus) doPublish(handler *eventHandler, topic string, args ...interface{}) {
@@ -179,6 +188,12 @@ func (bus *EventBus) removeHandler(topic string, idx int) {
 	copy(bus.handlers[topic][idx:], bus.handlers[topic][idx+1:])
 	bus.handlers[topic][l-1] = nil // or the zero value of T
 	bus.handlers[topic] = bus.handlers[topic][:l-1]
+}
+
+func (bus *EventBus) removeHandlerWithLock(topic string, idx int) {
+	bus.lock.Lock()
+	defer bus.lock.Unlock()
+	bus.removeHandler(topic, idx)
 }
 
 func (bus *EventBus) findHandlerIdx(topic string, callback reflect.Value) int {

@@ -3,12 +3,19 @@ package daemon
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/kinfkong/ikatago-server/config"
+	"github.com/kinfkong/ikatago-server/event"
 	"github.com/kinfkong/ikatago-server/nat"
 	"github.com/kinfkong/ikatago-server/utils"
 	uuid "github.com/satori/go.uuid"
@@ -18,10 +25,12 @@ type HeartBeatCommandHandler func(*ResponseCommand) error
 
 // Service type
 type Service struct {
-	queue        *utils.MB
-	PlatformName string
-	workerID     string
-	handlers     map[string]HeartBeatCommandHandler
+	canContribute  bool
+	numOfOpenFiles *int64
+	queue          *utils.MB
+	PlatformName   string
+	workerID       string
+	handlers       map[string]HeartBeatCommandHandler
 }
 
 var serviceInstance *Service
@@ -34,12 +43,27 @@ func GetService() *Service {
 
 	if serviceInstance == nil {
 		serviceInstance = &Service{
-			queue:    utils.NewMB(4096),
-			handlers: make(map[string]HeartBeatCommandHandler),
+			workerID:      uuid.NewV4().String(),
+			canContribute: false,
+			queue:         utils.NewMB(4096),
+			handlers:      make(map[string]HeartBeatCommandHandler),
 		}
 		serviceInstance.handlers["kill"] = KillCommandHandler
+		serviceInstance.handlers["preload-katago"] = PreloadKatagoCommandHandler
+		event.GetService().Subscribe(event.EventRunningCommandStatusChanged, serviceInstance.RunningCommandStatusChangedHandler)
 	}
 	return serviceInstance
+}
+
+func (service *Service) RunningCommandStatusChangedHandler(runningCommands []utils.CommandInfo) {
+	// log.Printf("DEBUG before got running commands: %v", runningCommands)
+	workerData, err := service.constructWorkerData(runningCommands)
+	if err != nil || workerData == nil {
+		log.Printf("ERROR failed to create worker data")
+	} else {
+		workerData.Important = true
+		service.AddToQueue(*workerData)
+	}
 }
 func (service *Service) IsDaemonAvailable() bool {
 	port := config.GetConfig().Get("daemon.port")
@@ -50,47 +74,143 @@ func (service *Service) IsDaemonAvailable() bool {
 	return err == nil && v > 0
 }
 
+func checkConnection(url string) error {
+	var client = &http.Client{
+		Timeout: time.Second * 20,
+	}
+
+	res, err := client.Head(url)
+	if err != nil {
+		log.Printf("ERROR failed to check connection: %+v for url: %s", err, url)
+		return err
+	}
+	if res.StatusCode != http.StatusOK {
+		return errors.New("invalid_status")
+	}
+	// log.Printf("INFO connection res: %+v for url: %s", res, url)
+	return nil
+}
+
+func (service *Service) CheckCanContribute() (bool, error) {
+	// check katagotraining.org connection
+	err := checkConnection("https://katagotraining.org")
+	if err != nil {
+		service.canContribute = false
+		return false, err
+	}
+	err = checkConnection("https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-b60c320-s6220126976-d2925574164.bin.gz")
+	if err != nil {
+		service.canContribute = false
+		return false, err
+	}
+	service.canContribute = true
+	return true, nil
+}
+
+func countOpenFiles() *int64 {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	out, err := exec.Command("/bin/sh", "-c", fmt.Sprintf("lsof -p %v", os.Getpid())).Output()
+	if err != nil {
+		log.Printf("failed to get fds: %+v\n", err)
+		return nil
+	}
+	lines := strings.Split(string(out), "\n")
+	num := int64(len(lines) - 1)
+	return &num
+}
+func (service *Service) CountOpenFiles() {
+	result := countOpenFiles()
+	service.numOfOpenFiles = result
+}
+func (service *Service) constructWorkerData(runningCommands []utils.CommandInfo) (*WorkerData, error) {
+	// run the gather infos
+	extraInfo := make(map[string]interface{})
+	natProvider, err := nat.GetNatProvider()
+	if err == nil {
+		natInfo, err := natProvider.GetInfo()
+		if err == nil {
+			extraInfo["nat"] = map[string]interface{}{
+				"host": natInfo.Host,
+				"port": natInfo.Port,
+			}
+		}
+	}
+	useGPUs := config.GetConfig().GetString("useGPUs")
+	isCPU := config.GetConfig().GetBool("isCPU")
+	if len(useGPUs) > 0 {
+		extraInfo["useGPUs"] = useGPUs
+	}
+	extraInfo["canContribute"] = service.canContribute
+	extraInfo["numOfOpenFiles"] = service.numOfOpenFiles
+	failedCommandInfos := utils.GetCmdManager().FetchFailedCommands()
+	failedCommands := make([]string, 0)
+	for _, fcmd := range failedCommandInfos {
+		errorMessage := ""
+		if fcmd.CmdError != nil {
+			errorMessage = *fcmd.CmdError
+		}
+		cmd := fmt.Sprintf("[%s] %s", errorMessage, strings.Join(fcmd.Args, " "))
+		failedCommands = append(failedCommands, cmd)
+	}
+	workerData := WorkerData{
+		ID:              service.workerID,
+		WorkerType:      "ikatago-server",
+		Timestamp:       time.Now(),
+		GPUs:            utils.GetGPUInfoFilterByUseGPUs(isCPU, &useGPUs),
+		RunningCommands: runningCommands,
+		ExtraInfo:       extraInfo,
+		FailedCommands:  failedCommands,
+	}
+
+	return &workerData, nil
+}
+
 func (service *Service) StartDaemonReport() {
-	log.Printf("Daemon report started")
-	workerID := uuid.NewV4().String()
-	service.workerID = workerID
+	log.Printf("Daemon report started with worker: %s", service.workerID)
+	var lastContributeCheckAt *time.Time = nil
 	go func() {
+		c := 0
 		for {
-			// run the gather infos
-			extraInfo := make(map[string]interface{})
-			natProvider, err := nat.GetNatProvider()
-			if err == nil {
-				natInfo, err := natProvider.GetInfo()
-				if err == nil {
-					extraInfo["nat"] = map[string]interface{}{
-						"host": natInfo.Host,
-						"port": natInfo.Port,
-					}
+			now := time.Now()
+			if lastContributeCheckAt == nil || lastContributeCheckAt.Before(time.Now().Add(-2*time.Hour)) {
+				lastContributeCheckAt = &now
+				go service.CheckCanContribute()
+				go service.CountOpenFiles()
+			}
+			workerData, err := service.constructWorkerData(utils.GetCmdManager().GetAllCmdInfo(true))
+			if err != nil || workerData == nil {
+				log.Printf("ERROR failed to create worker data")
+			} else {
+				c += 1
+				if c >= 20 {
+					log.Printf("worker id: [%s] gpus[%s] still trying to add message to queue", service.workerID, config.GetConfig().GetString("useGPUs"))
+					c = 0
 				}
+				service.AddToQueue(*workerData)
 			}
-			workerData := WorkerData{
-				ID:              workerID,
-				WorkerType:      "ikatago-server",
-				Timestamp:       time.Now(),
-				GPUs:            utils.GetGPUInfo(),
-				RunningCommands: utils.GetCmdManager().GetAllCmdInfo(),
-				ExtraInfo:       extraInfo,
-			}
-			service.AddToQueue(workerData)
 			time.Sleep(time.Second)
 		}
 
 	}()
 	failedCount := 0
+	c := 0
 	for {
 		batchData := service.queue.WaitTimeoutOrMax(time.Duration(time.Second), 100)
-		// log.Printf("fowarding: %d messages", len(batchData))
 		// do real sent
 		if len(batchData) > 0 {
+			c += 1
+			if c >= 20 {
+				log.Printf("worker id: [%s] gpus[%s] fowarding: %d messages", service.workerID, config.GetConfig().GetString("useGPUs"), len(batchData))
+				c = 0
+			}
+
 			data, _ := json.Marshal(batchData)
+			//log.Printf("Sending data: %s", string(data))
 			response, err := service.doSendWithRetry(data)
 			if err != nil {
-				log.Printf("ERROR failed to send data")
+				log.Printf("ERROR failed to send data by worker id: [%s] gpus[%s]", service.workerID, config.GetConfig().GetString("useGPUs"))
 				failedCount = failedCount + 1
 			} else {
 				// got heartbeat response
@@ -98,7 +218,16 @@ func (service *Service) StartDaemonReport() {
 				failedCount = 0
 			}
 			if failedCount >= 1 {
-				time.Sleep(time.Duration(failedCount) * time.Second)
+				for i := 0; i < failedCount; i++ {
+					log.Printf("worker id: [%s] gpus[%s] left [%v] seconds to sleep", service.workerID, config.GetConfig().GetString("useGPUs"), failedCount-i)
+					time.Sleep(time.Second)
+				}
+			}
+		} else {
+			c += 1
+			if c >= 20 {
+				log.Printf("worker id: [%s] gpus[%s] fowarding: %d messages", service.workerID, config.GetConfig().GetString("useGPUs"), len(batchData))
+				c = 0
 			}
 		}
 	}
